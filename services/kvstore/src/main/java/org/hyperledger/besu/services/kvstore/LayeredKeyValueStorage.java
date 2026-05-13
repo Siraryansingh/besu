@@ -33,6 +33,7 @@ import java.util.Spliterators;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.Lock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -51,6 +52,15 @@ public class LayeredKeyValueStorage extends SegmentedInMemoryKeyValueStorage
   private static final Logger LOG = LoggerFactory.getLogger(LayeredKeyValueStorage.class);
 
   private final SegmentedKeyValueStorage parent;
+
+  /**
+   * Supplier wired directly to the root (non-layered) storage's {@code isClosed()} method. All
+   * layers in the same stack share the same supplier reference, so {@link #isClosed()} executes in
+   * O(1) regardless of stack depth. This eliminates the CPU-saturating recursive delegation
+   * reported in issue #10498, where {@code LayeredKeyValueStorage.isClosed()} consumed 84 % of CPU
+   * by walking an arbitrarily-deep layer chain on every storage call.
+   */
+  private final BooleanSupplier rootIsClosedSupplier;
 
   /**
    * Instantiates a new Layered key value storage.
@@ -72,7 +82,30 @@ public class LayeredKeyValueStorage extends SegmentedInMemoryKeyValueStorage
       final SegmentedKeyValueStorage parent) {
     super(map);
     this.parent = parent;
+    // Walk the layer chain once to obtain the root supplier. Subsequent calls to isClosed() on
+    // any layer in this stack will invoke that single supplier directly (O(1)), avoiding the
+    // recursive chain that caused CPU saturation when many layers accumulated during a head stall.
+    this.rootIsClosedSupplier = resolveRootIsClosedSupplier(parent);
   }
+
+  /**
+   * Resolves the root {@code isClosed} supplier for this layer stack. If the immediate parent is
+   * itself a {@code LayeredKeyValueStorage}, we reuse its already-resolved supplier so we always
+   * end up calling the non-layered root exactly once per {@code isClosed} invocation.
+   *
+   * @param parent the parent storage
+   * @return a supplier that returns {@code true} when the root storage has been closed
+   */
+  private static BooleanSupplier resolveRootIsClosedSupplier(
+      final SegmentedKeyValueStorage parent) {
+    if (parent instanceof LayeredKeyValueStorage layeredParent) {
+      // Reuse the parent's already-resolved supplier (O(1), no stack walk needed).
+      return layeredParent.rootIsClosedSupplier;
+    }
+    // Root of the stack found: bind to its isClosed() method directly.
+    return parent::isClosed;
+  }
+
 
   @Override
   public boolean containsKey(final SegmentIdentifier segmentId, final byte[] key)
@@ -326,7 +359,8 @@ public class LayeredKeyValueStorage extends SegmentedInMemoryKeyValueStorage
 
   @Override
   public boolean isClosed() {
-    return parent.isClosed();
+    // O(1) — delegates directly to the root (non-layered) storage, skipping the recursive chain.
+    return rootIsClosedSupplier.getAsBoolean();
   }
 
   @Override
@@ -335,11 +369,12 @@ public class LayeredKeyValueStorage extends SegmentedInMemoryKeyValueStorage
   }
 
   private void throwIfClosed() {
-    if (parent.isClosed()) {
+    if (rootIsClosedSupplier.getAsBoolean()) {
       LOG.error("Attempting to use a closed RocksDBKeyValueStorage");
       throw new StorageException("Storage has been closed");
     }
   }
+
 
   private static class PeekingIterator<E> implements Iterator<E> {
     private final Iterator<E> iterator;

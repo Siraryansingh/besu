@@ -16,13 +16,17 @@ package org.hyperledger.besu.plugin.services.storage.rocksdb.segmented;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import org.hyperledger.besu.plugin.services.exception.StorageException;
 import org.hyperledger.besu.plugin.services.storage.SegmentIdentifier;
 import org.hyperledger.besu.plugin.services.storage.SegmentedKeyValueStorage;
 import org.hyperledger.besu.services.kvstore.LayeredKeyValueStorage;
+import org.hyperledger.besu.services.kvstore.SegmentedInMemoryKeyValueStorage;
 
 import java.util.List;
 import java.util.NavigableMap;
@@ -30,6 +34,7 @@ import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -48,6 +53,7 @@ public class LayeredKeyValueStorageTest {
 
   private LayeredKeyValueStorage layeredKeyValueStorage;
   private SegmentIdentifier segmentId;
+
 
   @BeforeEach
   void setUp() {
@@ -335,5 +341,123 @@ public class LayeredKeyValueStorageTest {
     assertArrayEquals(value2, resultList.get(1).getValue());
     assertArrayEquals(key3, resultList.get(2).getKey());
     assertArrayEquals(value3, resultList.get(2).getValue());
+  }
+
+  // -------------------------------------------------------------------------
+  // Tests for isClosed() O(1) fix (issue #10498)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Verifies that a single layer backed by an open in-memory root is not reported as closed. This
+   * is the baseline / happy-path for the O(1) isClosed() supplier approach.
+   */
+  @Test
+  void isClosedReturnsFalseWhenRootIsOpen() {
+    SegmentedInMemoryKeyValueStorage root = new SegmentedInMemoryKeyValueStorage();
+    LayeredKeyValueStorage layer = new LayeredKeyValueStorage(root);
+    assertFalse(layer.isClosed(), "Layer over open root must not be closed");
+  }
+
+  /**
+   * Verifies that when the root storage's isClosed() returns true (simulated via a mock), all
+   * layers in the stack immediately reflect the closed state without recursive traversal.
+   */
+  @Test
+  void isClosedReturnsTrueWhenRootIsClosed() {
+    AtomicBoolean rootClosed = new AtomicBoolean(false);
+    SegmentedKeyValueStorage mockRoot = mock(SegmentedKeyValueStorage.class);
+    when(mockRoot.isClosed()).thenAnswer(inv -> rootClosed.get());
+
+    LayeredKeyValueStorage layer1 = new LayeredKeyValueStorage(mockRoot);
+    LayeredKeyValueStorage layer2 = new LayeredKeyValueStorage(layer1);
+    LayeredKeyValueStorage layer3 = new LayeredKeyValueStorage(layer2);
+
+    assertFalse(layer1.isClosed(), "layer1 must not be closed before root closes");
+    assertFalse(layer2.isClosed(), "layer2 must not be closed before root closes");
+    assertFalse(layer3.isClosed(), "layer3 must not be closed before root closes");
+
+    // Simulate root close.
+    rootClosed.set(true);
+
+    assertTrue(layer1.isClosed(), "layer1 must be closed after root closes");
+    assertTrue(layer2.isClosed(), "layer2 must be closed after root closes");
+    assertTrue(layer3.isClosed(), "layer3 must be closed after root closes");
+  }
+
+  /**
+   * Stress test: build a stack of 512 layers (matching RETAINED_LAYERS) and verify that isClosed()
+   * never causes a StackOverflowError and returns the correct answer. This directly reproduces the
+   * condition described in issue #10498.
+   */
+  @Test
+  void isClosedDoesNotStackOverflowWithDeepLayerChain() {
+    AtomicBoolean rootClosed = new AtomicBoolean(false);
+    SegmentedKeyValueStorage mockRoot = mock(SegmentedKeyValueStorage.class);
+    when(mockRoot.isClosed()).thenAnswer(inv -> rootClosed.get());
+
+    final int DEPTH = 512;
+    LayeredKeyValueStorage current = new LayeredKeyValueStorage(mockRoot);
+    for (int i = 1; i < DEPTH; i++) {
+      current = new LayeredKeyValueStorage(current);
+    }
+
+    // Must not throw StackOverflowError and must return false while root is open.
+    assertFalse(current.isClosed(), "Deep layer stack must not be closed when root is open");
+
+    rootClosed.set(true);
+    assertTrue(current.isClosed(), "Deep layer stack must be closed when root closes");
+  }
+
+  /**
+   * Verifies that a layer whose root is already closed at construction time correctly reports as
+   * closed immediately.
+   */
+  @Test
+  void isClosedReturnsTrueForLayerCreatedAfterRootClosed() {
+    SegmentedKeyValueStorage mockRoot = mock(SegmentedKeyValueStorage.class);
+    when(mockRoot.isClosed()).thenReturn(true);
+
+    LayeredKeyValueStorage layer = new LayeredKeyValueStorage(mockRoot);
+    assertTrue(layer.isClosed(), "Layer created over an already-closed root must be closed");
+  }
+
+  /**
+   * Verifies that calling get() on a layer whose root has been closed throws a StorageException,
+   * not a NullPointerException or StackOverflowError.
+   */
+  @Test
+  void getThrowsStorageExceptionWhenRootIsClosed() {
+    AtomicBoolean rootClosed = new AtomicBoolean(false);
+    SegmentedKeyValueStorage mockRoot = mock(SegmentedKeyValueStorage.class);
+    when(mockRoot.isClosed()).thenAnswer(inv -> rootClosed.get());
+
+    LayeredKeyValueStorage layer1 = new LayeredKeyValueStorage(mockRoot);
+    LayeredKeyValueStorage layer2 = new LayeredKeyValueStorage(layer1);
+
+    // Close the root before performing a storage operation.
+    rootClosed.set(true);
+
+    assertThrows(
+        StorageException.class,
+        () -> layer2.get(segmentId, new byte[] {1}),
+        "get() on a closed layer stack must throw StorageException");
+  }
+
+  /**
+   * Verifies that startTransaction() on a closed layer stack throws a StorageException rather than
+   * silently returning a transaction that will fail later.
+   */
+  @Test
+  void startTransactionThrowsStorageExceptionWhenRootIsClosed() {
+    AtomicBoolean rootClosed = new AtomicBoolean(true);
+    SegmentedKeyValueStorage mockRoot = mock(SegmentedKeyValueStorage.class);
+    when(mockRoot.isClosed()).thenAnswer(inv -> rootClosed.get());
+
+    LayeredKeyValueStorage layer = new LayeredKeyValueStorage(mockRoot);
+
+    assertThrows(
+        StorageException.class,
+        layer::startTransaction,
+        "startTransaction() on a closed layer stack must throw StorageException");
   }
 }
